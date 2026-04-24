@@ -1,0 +1,7 @@
+node_modules/
+server/data/*.sqlite-shm
+server/data/*.sqlite-wal
+exam-system.out
+exam-system.err
+exam-system.pid
+client/dist/
