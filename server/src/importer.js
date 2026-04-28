@@ -49,6 +49,15 @@ export async function extractTextFromUpload(file) {
   throw new Error('Unable to extract text from this file. TXT works directly. For DOC, DOCX, or PDF, configure Apache Tika via TIKA_URL or install the tika CLI.');
 }
 
+function stripHtml(text) {
+  return text
+    .replace(/<\/?p[^>]*>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#0;/g, ' ');
+}
+
 function cleanupLine(line) {
   return line.replace(/\r/g, '').trim();
 }
@@ -97,7 +106,7 @@ function parseQuestionBlock(block, sourceName) {
 }
 
 export function parseQuestionsFromText(rawText, sourceName = 'manual-import') {
-  const normalized = rawText.replace(/\r\n/g, '\n');
+  const normalized = stripHtml(rawText).replace(/\r\n/g, '\n');
   const blocks = normalized
     .split(/\n\s*\n(?=(?:Q(?:UESTION)?\s*\d*|\d+[\).]|[^\n]+\nA[\).:-]))/i)
     .map((chunk) => chunk.trim())

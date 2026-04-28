@@ -27,6 +27,14 @@ function seedIfEmpty() {
   const count = db.prepare('SELECT COUNT(*) as count FROM questions').get().count;
   if (count > 0) return;
 
+  const roomInsert = db.prepare(`
+    INSERT INTO rooms (source_name, display_name, is_active)
+    VALUES (?, ?, 1)
+    ON CONFLICT(source_name) DO NOTHING
+  `);
+  roomInsert.run('seed', 'seed');
+  const seedRoom = db.prepare(`SELECT id FROM rooms WHERE source_name = 'seed'`).get();
+
   const sampleQuestions = [
     ['What does HTML stand for?', 'Hyper Text Markup Language', 'High Transfer Machine Language', 'Home Tool Markup Language', 'Hyperlink Transfer Mode Language', 'A'],
     ['Which CSS utility framework is used in this project?', 'Bootstrap', 'Bulma', 'Tailwind CSS', 'Foundation', 'C'],
@@ -35,40 +43,90 @@ function seedIfEmpty() {
   ];
 
   const insert = db.prepare(`
-    INSERT INTO questions (question_text, choice_a, choice_b, choice_c, choice_d, correct_choice, source_name, is_active)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    INSERT INTO questions (room_id, question_text, choice_a, choice_b, choice_c, choice_d, correct_choice, source_name, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
 
   for (const row of sampleQuestions) {
-    insert.run(...row, 'seed');
+    insert.run(seedRoom.id, ...row, 'seed');
   }
 }
 
-function getLeaderboard() {
+function getActiveQuestionCount(roomId) {
+  return db.prepare('SELECT COUNT(*) AS count FROM questions WHERE is_active = 1 AND room_id = ?').get(roomId).count;
+}
+
+function getLeaderboard(roomId) {
   return db.prepare(`
-    SELECT username, display_name, best_score AS total_score
-    FROM users
-    ORDER BY best_score DESC, created_at ASC
+    SELECT u.username, u.display_name, urs.best_score AS total_score
+    FROM user_room_scores urs
+    JOIN users u ON u.id = urs.user_id
+    WHERE urs.room_id = ?
+    ORDER BY urs.best_score DESC, urs.updated_at ASC
+    LIMIT 10
+  `).all(roomId);
+}
+
+function getGlobalLeaderboard() {
+  return db.prepare(`
+    SELECT u.username, u.display_name, urs.best_score AS total_score, r.display_name AS room_display_name
+    FROM user_room_scores urs
+    JOIN users u ON u.id = urs.user_id
+    JOIN rooms r ON r.id = urs.room_id
+    WHERE urs.id IN (
+      SELECT urs2.id
+      FROM user_room_scores urs2
+      WHERE urs2.user_id = urs.user_id
+      ORDER BY urs2.best_score DESC, urs2.updated_at ASC
+      LIMIT 1
+    )
+    ORDER BY urs.best_score DESC, u.created_at ASC
     LIMIT 10
   `).all();
 }
 
-function getOrCreateActiveSession(userId) {
+function getRooms(includeInactive = false) {
+  const baseQuery = `
+    SELECT r.id, r.source_name, r.display_name, r.is_active,
+           COUNT(q.id) AS question_count,
+           MAX(q.created_at) AS last_imported_at
+    FROM rooms r
+    LEFT JOIN questions q ON q.room_id = r.id
+    ${includeInactive ? '' : 'WHERE r.is_active = 1'}
+    GROUP BY r.id, r.source_name, r.display_name, r.is_active
+    ORDER BY r.updated_at DESC, r.display_name ASC
+  `;
+  return db.prepare(baseQuery).all();
+}
+
+function ensureUserRoomScore(userId, roomId) {
+  db.prepare(`
+    INSERT INTO user_room_scores (user_id, room_id, best_score)
+    VALUES (?, ?, 0)
+    ON CONFLICT(user_id, room_id) DO NOTHING
+  `).run(userId, roomId);
+
+  return db.prepare(`
+    SELECT best_score FROM user_room_scores WHERE user_id = ? AND room_id = ?
+  `).get(userId, roomId);
+}
+
+function getOrCreateActiveSession(userId, roomId) {
   let session = db.prepare(`
-    SELECT id, user_id, status, score, progress_count, answered_question_ids
+    SELECT id, user_id, room_id, status, score, progress_count, answered_question_ids
     FROM sessions
-    WHERE user_id = ? AND status = 'active'
+    WHERE user_id = ? AND room_id = ? AND status = 'active'
     ORDER BY id DESC
     LIMIT 1
-  `).get(userId);
+  `).get(userId, roomId);
 
   if (!session) {
     const info = db.prepare(`
-      INSERT INTO sessions (user_id, status, score, progress_count, answered_question_ids)
-      VALUES (?, 'active', 0, 0, '[]')
-    `).run(userId);
+      INSERT INTO sessions (user_id, room_id, status, score, progress_count, answered_question_ids)
+      VALUES (?, ?, 'active', 0, 0, '[]')
+    `).run(userId, roomId);
     session = db.prepare(`
-      SELECT id, user_id, status, score, progress_count, answered_question_ids
+      SELECT id, user_id, room_id, status, score, progress_count, answered_question_ids
       FROM sessions
       WHERE id = ?
     `).get(info.lastInsertRowid);
@@ -77,32 +135,30 @@ function getOrCreateActiveSession(userId) {
   return session;
 }
 
-function resetSession(userId) {
-  db.prepare(`UPDATE sessions SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND status = 'active'`).run(userId);
+function resetSession(userId, roomId) {
+  db.prepare(`UPDATE sessions SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND room_id = ? AND status = 'active'`).run(userId, roomId);
   const info = db.prepare(`
-    INSERT INTO sessions (user_id, status, score, progress_count, answered_question_ids)
-    VALUES (?, 'active', 0, 0, '[]')
-  `).run(userId);
+    INSERT INTO sessions (user_id, room_id, status, score, progress_count, answered_question_ids)
+    VALUES (?, ?, 'active', 0, 0, '[]')
+  `).run(userId, roomId);
   return db.prepare(`
-    SELECT id, user_id, status, score, progress_count, answered_question_ids
+    SELECT id, user_id, room_id, status, score, progress_count, answered_question_ids
     FROM sessions WHERE id = ?
   `).get(info.lastInsertRowid);
 }
 
-function getActiveQuestionCount() {
-  return db.prepare('SELECT COUNT(*) AS count FROM questions WHERE is_active = 1').get().count;
-}
-
-function buildUserPayload(user, session) {
+function buildUserPayload(user, session, roomId) {
+  const scoreRow = ensureUserRoomScore(user.id, roomId);
   return {
     id: user.id,
     username: user.username,
     display_name: user.display_name,
     total_score: session.score,
-    best_score: user.best_score,
+    best_score: scoreRow?.best_score ?? 0,
     session_id: session.id,
     progress_count: session.progress_count,
-    active_question_count: getActiveQuestionCount()
+    active_question_count: getActiveQuestionCount(roomId),
+    room_id: roomId
   };
 }
 
@@ -110,74 +166,93 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
 });
 
+app.get('/api/rooms', (_req, res) => {
+  res.json({ rooms: getRooms(false) });
+});
+
 app.post('/api/auth/guest', (req, res) => {
-  const { username } = req.body || {};
+  const { username, roomId } = req.body || {};
   const check = validateUsername(username);
   if (!check.valid) {
     return res.status(400).json({ error: check.message });
   }
 
   const normalized = check.normalized;
-  let user = db.prepare('SELECT id, username, display_name, best_score FROM users WHERE username = ?').get(normalized);
-  if (!user) {
-    const info = db.prepare('INSERT INTO users (username, display_name) VALUES (?, ?)').run(normalized, normalized);
-    user = db.prepare('SELECT id, username, display_name, best_score FROM users WHERE id = ?').get(info.lastInsertRowid);
+  const room = db.prepare('SELECT id, source_name, display_name, is_active FROM rooms WHERE id = ?').get(Number(roomId));
+  if (!room || !room.is_active) {
+    return res.status(400).json({ error: 'Please choose an active room.' });
   }
 
-  const session = getOrCreateActiveSession(user.id);
-  res.json({ user: buildUserPayload(user, session), leaderboard: getLeaderboard(), activeQuestionCount: getActiveQuestionCount() });
+  let user = db.prepare('SELECT id, username, display_name FROM users WHERE username = ?').get(normalized);
+  if (!user) {
+    const info = db.prepare('INSERT INTO users (username, display_name) VALUES (?, ?)').run(normalized, normalized);
+    user = db.prepare('SELECT id, username, display_name FROM users WHERE id = ?').get(info.lastInsertRowid);
+  }
+
+  const session = getOrCreateActiveSession(user.id, room.id);
+  res.json({
+    user: buildUserPayload(user, session, room.id),
+    leaderboard: getLeaderboard(room.id),
+    activeQuestionCount: getActiveQuestionCount(room.id),
+    room
+  });
 });
 
-app.get('/api/leaderboard', (_req, res) => {
-  res.json({ leaderboard: getLeaderboard() });
+app.get('/api/leaderboard', (req, res) => {
+  const roomId = Number(req.query.roomId);
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    return res.json({ leaderboard: getGlobalLeaderboard(), scope: 'global' });
+  }
+  res.json({ leaderboard: getLeaderboard(roomId), scope: 'room' });
 });
 
 app.get('/api/questions/next', (req, res) => {
   const userId = Number(req.query.userId);
-  if (!Number.isInteger(userId) || userId <= 0) {
-    return res.status(400).json({ error: 'Valid userId is required.' });
+  const roomId = Number(req.query.roomId);
+  if (!Number.isInteger(userId) || userId <= 0 || !Number.isInteger(roomId) || roomId <= 0) {
+    return res.status(400).json({ error: 'Valid userId and roomId are required.' });
   }
 
-  const user = db.prepare('SELECT id, username, display_name, best_score FROM users WHERE id = ?').get(userId);
+  const user = db.prepare('SELECT id, username, display_name FROM users WHERE id = ?').get(userId);
   if (!user) {
     return res.status(404).json({ error: 'User not found.' });
   }
 
-  const session = getOrCreateActiveSession(userId);
+  const session = getOrCreateActiveSession(userId, roomId);
   const answeredIds = JSON.parse(session.answered_question_ids || '[]');
 
   let question;
   if (answeredIds.length > 0) {
     const placeholders = answeredIds.map(() => '?').join(',');
     question = db.prepare(`
-      SELECT id, question_text, choice_a, choice_b, choice_c, choice_d
+      SELECT id, question_text, choice_a, choice_b, choice_c, choice_d, correct_choice
       FROM questions
-      WHERE is_active = 1 AND id NOT IN (${placeholders})
+      WHERE room_id = ? AND is_active = 1 AND id NOT IN (${placeholders})
       ORDER BY RANDOM()
       LIMIT 1
-    `).get(...answeredIds);
+    `).get(roomId, ...answeredIds);
   } else {
     question = db.prepare(`
-      SELECT id, question_text, choice_a, choice_b, choice_c, choice_d
+      SELECT id, question_text, choice_a, choice_b, choice_c, choice_d, correct_choice
       FROM questions
-      WHERE is_active = 1
+      WHERE room_id = ? AND is_active = 1
       ORDER BY RANDOM()
       LIMIT 1
-    `).get();
+    `).get(roomId);
   }
 
   if (!question) {
-    const newSession = resetSession(userId);
+    const newSession = resetSession(userId, roomId);
     question = db.prepare(`
-      SELECT id, question_text, choice_a, choice_b, choice_c, choice_d
+      SELECT id, question_text, choice_a, choice_b, choice_c, choice_d, correct_choice
       FROM questions
-      WHERE is_active = 1
+      WHERE room_id = ? AND is_active = 1
       ORDER BY RANDOM()
       LIMIT 1
-    `).get();
+    `).get(roomId);
 
     if (!question) {
-      return res.status(404).json({ error: 'No active questions available.' });
+      return res.status(404).json({ error: 'No active questions available in this room.' });
     }
 
     return res.json({
@@ -192,8 +267,8 @@ app.get('/api/questions/next', (req, res) => {
           D: question.choice_d
         }
       },
-      user: buildUserPayload(user, newSession),
-      activeQuestionCount: getActiveQuestionCount()
+      user: buildUserPayload(user, newSession, roomId),
+      activeQuestionCount: getActiveQuestionCount(roomId)
     });
   }
 
@@ -209,15 +284,15 @@ app.get('/api/questions/next', (req, res) => {
         D: question.choice_d
       }
     },
-    user: buildUserPayload(user, session),
-    activeQuestionCount: getActiveQuestionCount()
+    user: buildUserPayload(user, session, roomId),
+    activeQuestionCount: getActiveQuestionCount(roomId)
   });
 });
 
 app.get('/api/questions/fifty-fifty', (req, res) => {
   const questionId = Number(req.query.questionId);
   const question = db.prepare(`
-    SELECT choice_a, choice_b, choice_c, choice_d, correct_choice
+    SELECT correct_choice
     FROM questions
     WHERE id = ?
   `).get(questionId);
@@ -232,17 +307,17 @@ app.get('/api/questions/fifty-fifty', (req, res) => {
 });
 
 app.post('/api/questions/answer', (req, res) => {
-  const { userId, questionId, selectedChoice } = req.body || {};
-  const user = db.prepare('SELECT id, username, display_name, best_score FROM users WHERE id = ?').get(userId);
-  const question = db.prepare('SELECT id, correct_choice FROM questions WHERE id = ?').get(questionId);
+  const { userId, roomId, questionId, selectedChoice } = req.body || {};
+  const user = db.prepare('SELECT id, username, display_name FROM users WHERE id = ?').get(userId);
+  const question = db.prepare('SELECT id, room_id, correct_choice FROM questions WHERE id = ?').get(questionId);
 
-  if (!user || !question) {
-    return res.status(400).json({ error: 'Invalid user or question.' });
+  if (!user || !question || Number(roomId) !== question.room_id) {
+    return res.status(400).json({ error: 'Invalid user, room, or question.' });
   }
 
-  let session = getOrCreateActiveSession(userId);
+  let session = getOrCreateActiveSession(userId, roomId);
   const picked = String(selectedChoice || 'TIMEOUT').toUpperCase();
-  if (!["A", "B", "C", "D", "TIMEOUT", "Z"].includes(picked)) {
+  if (!['A', 'B', 'C', 'D', 'TIMEOUT', 'Z'].includes(picked)) {
     return res.status(400).json({ error: 'Invalid choice.' });
   }
 
@@ -253,9 +328,9 @@ app.post('/api/questions/answer', (req, res) => {
   const nextAnsweredIds = answeredIds.includes(questionId) ? answeredIds : [...answeredIds, questionId];
 
   db.prepare(`
-    INSERT INTO attempts (user_id, session_id, question_id, selected_choice, is_correct, score_delta)
-    VALUES (?, ?, ?, ?, ?, ?)
-  `).run(userId, session.id, questionId, normalizedPick, isCorrect ? 1 : 0, scoreDelta);
+    INSERT INTO attempts (user_id, session_id, room_id, question_id, selected_choice, is_correct, score_delta)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(userId, session.id, roomId, questionId, normalizedPick, isCorrect ? 1 : 0, scoreDelta);
 
   if (isCorrect) {
     const newScore = session.score + scoreDelta;
@@ -266,35 +341,39 @@ app.post('/api/questions/answer', (req, res) => {
       WHERE id = ?
     `).run(newScore, newProgress, JSON.stringify(nextAnsweredIds), session.id);
 
-    if (newScore > user.best_score) {
-      db.prepare('UPDATE users SET best_score = ? WHERE id = ?').run(newScore, userId);
-      user.best_score = newScore;
+    const scoreRow = ensureUserRoomScore(userId, roomId);
+    if (newScore > (scoreRow?.best_score ?? 0)) {
+      db.prepare(`
+        UPDATE user_room_scores
+        SET best_score = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = ? AND room_id = ?
+      `).run(newScore, userId, roomId);
     }
 
-    session = db.prepare('SELECT id, user_id, status, score, progress_count, answered_question_ids FROM sessions WHERE id = ?').get(session.id);
+    session = db.prepare('SELECT id, user_id, room_id, status, score, progress_count, answered_question_ids FROM sessions WHERE id = ?').get(session.id);
     return res.json({
       correct: true,
       correctChoice: question.correct_choice,
       scoreDelta,
       totalScore: session.score,
-      user: buildUserPayload(user, session),
-      leaderboard: getLeaderboard(),
+      user: buildUserPayload(user, session, roomId),
+      leaderboard: getLeaderboard(roomId),
       sessionReset: false,
-      activeQuestionCount: getActiveQuestionCount()
+      activeQuestionCount: getActiveQuestionCount(roomId)
     });
   }
 
   db.prepare(`UPDATE sessions SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(session.id);
-  const newSession = resetSession(userId);
+  const newSession = resetSession(userId, roomId);
   return res.json({
     correct: false,
     correctChoice: question.correct_choice,
     scoreDelta: 0,
     totalScore: 0,
-    user: buildUserPayload(user, newSession),
-    leaderboard: getLeaderboard(),
+    user: buildUserPayload(user, newSession, roomId),
+    leaderboard: getLeaderboard(roomId),
     sessionReset: true,
-    activeQuestionCount: getActiveQuestionCount()
+    activeQuestionCount: getActiveQuestionCount(roomId)
   });
 });
 
@@ -304,12 +383,31 @@ app.post('/api/admin/import', upload.single('file'), async (req, res) => {
   }
 
   try {
+    const roomInsert = db.prepare(`
+      INSERT INTO rooms (source_name, display_name, is_active)
+      VALUES (?, ?, 1)
+      ON CONFLICT(source_name) DO NOTHING
+    `);
+    roomInsert.run(req.file.originalname, req.file.originalname);
+    const room = db.prepare(`SELECT id, source_name FROM rooms WHERE source_name = ?`).get(req.file.originalname);
+
     const text = await extractTextFromUpload(req.file);
-    const questions = parseQuestionsFromText(text, req.file.originalname);
+    let questions;
+    try {
+      questions = parseQuestionsFromText(text, req.file.originalname).map((row) => ({
+        ...row,
+        room_id: room.id
+      }));
+    } catch (parseError) {
+      return res.status(400).json({
+        error: parseError.message || 'Import failed.',
+        extractedPreview: String(text || '').replace(/\s+/g, ' ').trim().slice(0, 1200)
+      });
+    }
 
     const insert = db.prepare(`
-      INSERT INTO questions (question_text, choice_a, choice_b, choice_c, choice_d, correct_choice, source_name, is_active)
-      VALUES (@question_text, @choice_a, @choice_b, @choice_c, @choice_d, @correct_choice, @source_name, 1)
+      INSERT INTO questions (room_id, question_text, choice_a, choice_b, choice_c, choice_d, correct_choice, source_name, is_active)
+      VALUES (@room_id, @question_text, @choice_a, @choice_b, @choice_c, @choice_d, @correct_choice, @source_name, 1)
     `);
 
     const transaction = db.transaction((rows) => {
@@ -318,7 +416,7 @@ app.post('/api/admin/import', upload.single('file'), async (req, res) => {
 
     transaction(questions);
 
-    res.json({ imported: questions.length, preview: questions.slice(0, 3) });
+    res.json({ imported: questions.length, preview: questions.slice(0, 3), room });
   } catch (error) {
     res.status(400).json({ error: error.message || 'Import failed.' });
   }
@@ -326,61 +424,69 @@ app.post('/api/admin/import', upload.single('file'), async (req, res) => {
 
 app.get('/api/admin/questions', (_req, res) => {
   const questions = db.prepare(`
-    SELECT id, question_text, choice_a, choice_b, choice_c, choice_d, correct_choice, source_name, is_active, created_at
-    FROM questions
-    ORDER BY id DESC
+    SELECT q.id, q.question_text, q.choice_a, q.choice_b, q.choice_c, q.choice_d, q.correct_choice,
+           q.source_name, q.is_active, q.created_at, r.display_name AS room_name
+    FROM questions q
+    LEFT JOIN rooms r ON r.id = q.room_id
+    ORDER BY q.id DESC
     LIMIT 50
   `).all();
   res.json({ questions });
 });
 
 app.get('/api/admin/sources', (_req, res) => {
-  const sources = db.prepare(`
-    SELECT source_name, COUNT(*) AS question_count, MAX(created_at) AS last_imported_at, MIN(is_active) AS is_active
-    FROM questions
-    WHERE source_name IS NOT NULL AND TRIM(source_name) <> ''
-    GROUP BY source_name
-    ORDER BY last_imported_at DESC, source_name ASC
-  `).all();
-  res.json({ sources });
+  res.json({ sources: getRooms(true) });
 });
 
-app.patch('/api/admin/sources/:sourceName', (req, res) => {
-  const sourceName = decodeURIComponent(req.params.sourceName || '').trim();
-  const { isActive } = req.body || {};
-
-  if (!sourceName) {
-    return res.status(400).json({ error: 'sourceName is required.' });
+app.patch('/api/admin/sources/:roomId', (req, res) => {
+  const roomId = Number(req.params.roomId);
+  const { displayName, isActive } = req.body || {};
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    return res.status(400).json({ error: 'Valid roomId is required.' });
   }
 
-  if (typeof isActive !== 'boolean') {
-    return res.status(400).json({ error: 'isActive boolean is required.' });
+  const room = db.prepare('SELECT id, source_name, display_name, is_active FROM rooms WHERE id = ?').get(roomId);
+  if (!room) {
+    return res.status(404).json({ error: 'Room not found.' });
   }
 
-  const info = db.prepare('UPDATE questions SET is_active = ? WHERE source_name = ?').run(isActive ? 1 : 0, sourceName);
-  res.json({ updated: info.changes, sourceName, isActive });
+  const nextName = typeof displayName === 'string' && displayName.trim() ? displayName.trim() : room.display_name;
+  const nextActive = typeof isActive === 'boolean' ? (isActive ? 1 : 0) : room.is_active;
+
+  db.prepare(`
+    UPDATE rooms
+    SET display_name = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(nextName, nextActive, roomId);
+
+  db.prepare(`UPDATE questions SET is_active = ? WHERE room_id = ?`).run(nextActive, roomId);
+
+  const updated = db.prepare('SELECT id, source_name, display_name, is_active FROM rooms WHERE id = ?').get(roomId);
+  res.json({ room: updated });
 });
 
-app.delete('/api/admin/sources/:sourceName', (req, res) => {
-  const sourceName = decodeURIComponent(req.params.sourceName || '').trim();
-  if (!sourceName) {
-    return res.status(400).json({ error: 'sourceName is required.' });
+app.delete('/api/admin/sources/:roomId', (req, res) => {
+  const roomId = Number(req.params.roomId);
+  if (!Number.isInteger(roomId) || roomId <= 0) {
+    return res.status(400).json({ error: 'Valid roomId is required.' });
   }
 
   try {
-    const questions = db.prepare('SELECT id FROM questions WHERE source_name = ?').all(sourceName);
-    const questionIds = questions.map((row) => row.id);
+    const questionIds = db.prepare('SELECT id FROM questions WHERE room_id = ?').all(roomId).map((row) => row.id);
 
     const transaction = db.transaction(() => {
       if (questionIds.length > 0) {
         const placeholders = questionIds.map(() => '?').join(',');
         db.prepare(`DELETE FROM attempts WHERE question_id IN (${placeholders})`).run(...questionIds);
       }
-      return db.prepare('DELETE FROM questions WHERE source_name = ?').run(sourceName);
+      db.prepare('DELETE FROM sessions WHERE room_id = ?').run(roomId);
+      db.prepare('DELETE FROM user_room_scores WHERE room_id = ?').run(roomId);
+      db.prepare('DELETE FROM questions WHERE room_id = ?').run(roomId);
+      return db.prepare('DELETE FROM rooms WHERE id = ?').run(roomId);
     });
 
     const info = transaction();
-    res.json({ deleted: info.changes, sourceName });
+    res.json({ deleted: info.changes, roomId });
   } catch (error) {
     res.status(500).json({ error: error.message || 'Delete failed.' });
   }
